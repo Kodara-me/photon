@@ -91,8 +91,10 @@ class DeviceMonitorTests(unittest.TestCase):
              mock.patch.object(DeviceMonitor, "apply_startup", side_effect=startup), \
              mock.patch("photon.monitor.ReceiverNotificationManager"), \
              mock.patch("photon.monitor.G733NotificationManager"), \
+             mock.patch("photon.gigabyte_rgb.recover_controller") as recover, \
              mock.patch("tools.photon_enumerate.enumerate_devices", return_value=[]):
             run_monitor()
+        recover.assert_called_once_with()
 
     def test_duplicate_interfaces_for_one_device_are_debounced(self):
         calls = []

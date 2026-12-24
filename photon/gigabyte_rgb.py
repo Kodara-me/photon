@@ -5,6 +5,7 @@ Protocol and measured identities are recorded in docs/slices/18-fan-rgb-test.md.
 
 from __future__ import annotations
 
+import logging
 import os
 import struct
 import time
@@ -19,6 +20,7 @@ try:  # Linux-only: Windows goes through hidapi feature reports.
 except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
+LOGGER = logging.getLogger(__name__)
 Trace = Callable[[str, bytes], None]
 
 
@@ -53,6 +55,11 @@ HEADERS = {"d-led1": 5, "d-led2": 6, "led-c1": 1, "led-c2": 4}
 # Eight effect banks (CC20..CC27) in the protocol reference. Their physical
 # correspondence on firmware 3.5.5.0 remains experimental, including the aliases above.
 RGB_SLOTS = range(8)
+# Recovery of a controller the kernel could not configure; see docs/slices/21-usb-recovery.md.
+RECOVERY_ATTEMPTS = 2
+PORT_OFF_SECONDS = 2.0
+# Longer than the kernel's 5 s USB control timeout, so an enumeration still under way ends.
+SETTLE_SECONDS = 6.0
 
 
 @dataclass(frozen=True)
@@ -91,6 +98,58 @@ def discover_controller(
     if len(controllers) != 1:
         raise RuntimeError(f"expected one verified ITE RGB controller; found {len(controllers)}")
     return controllers[0]
+
+
+def _unconfigured_controller(usb_root: Path) -> Path | None:
+    """Return the controller's USB device when the kernel sees it but could not configure it."""
+    for device in sorted(usb_root.glob("*")):
+        try:
+            identity = tuple((device / name).read_text().strip().lower() for name in ("idVendor", "idProduct"))
+            if identity == ("048d", "5702") and not (device / "bConfigurationValue").read_text().strip():
+                return device
+        except OSError:  # an interface entry, or a device that has just left
+            continue
+    return None
+
+
+def _cycle_port(device: Path, sleep: Callable[[float], None]) -> None:
+    switch = (device / "port").resolve(strict=True) / "disable"
+    try:
+        switch.write_text("1")
+        sleep(PORT_OFF_SECONDS)
+    finally:
+        switch.write_text("0")
+
+
+def recover_controller(
+    usb_root: Path = Path("/sys/bus/usb/devices"),
+    dmi_root: Path = Path("/sys/class/dmi/id"),
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Turn the controller's USB port off and on when the kernel failed to configure it.
+
+    Such a controller has no hidraw node. A successful recovery raises the usual udev
+    event, which applies the color. A configured controller is never touched.
+    """
+    try:
+        if (dmi_root / "board_name").read_text().strip() != BOARD_NAME:
+            return
+        if _unconfigured_controller(usb_root) is None:
+            return
+        sleep(SETTLE_SECONDS)
+        for attempt in range(1, RECOVERY_ATTEMPTS + 1):
+            device = _unconfigured_controller(usb_root)
+            if device is None:
+                return
+            LOGGER.warning("motherboard RGB controller %s has no USB configuration; restarting its port (%d/%d)",
+                           device.name, attempt, RECOVERY_ATTEMPTS)
+            _cycle_port(device, sleep)
+            sleep(SETTLE_SECONDS)
+        if _unconfigured_controller(usb_root) is not None:
+            LOGGER.warning("the motherboard RGB controller still has no USB configuration; "
+                           "turn the computer off and cut its power for a few seconds")
+    except OSError as exc:
+        LOGGER.warning("could not restart the motherboard RGB controller's USB port: %s", exc)
 
 
 def require_rgb_apps_absent(proc_root: Path = Path("/proc")) -> None:

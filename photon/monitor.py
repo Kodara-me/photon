@@ -206,6 +206,8 @@ def run_monitor(*, config_path: str = str(DEFAULT_CONFIG_PATH)) -> None:
     udev_monitor.filter_by(subsystem="hidraw")
     from tools.photon_enumerate import enumerate_devices
 
+    from .gigabyte_rgb import recover_controller
+
     # Subscribe before startup I/O so an arrival while initialization is slow
     # remains queued for the loop below.
     udev_monitor.start()
@@ -215,6 +217,7 @@ def run_monitor(*, config_path: str = str(DEFAULT_CONFIG_PATH)) -> None:
     devices = enumerate_devices()
     receiver_notifications.refresh(devices)
     g733_notifications.refresh(devices)
+    recover_controller()  # its return is a udev event, queued for the loop below
     for device in iter(udev_monitor.poll, None):
         try:
             if getattr(device, "action", None) == "add":
