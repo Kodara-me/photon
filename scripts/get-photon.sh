@@ -6,7 +6,7 @@
 # Usage: get-photon.sh [--version <tag>] [--yes] [--dry-run] [--help]
 #
 #   --version <tag>  install this release (for example v0.1.0) instead of the latest
-#   --yes            answer yes to every question
+#   --yes            answer yes to every question, missing packages included
 #   --dry-run        download and check, then print the install command without running it
 #
 # Exit codes: 0 installed or already installed, 1 failure or refusal.
@@ -80,6 +80,50 @@ run() {
     fi
 }
 
+# is_installed <package>: asks the package manager of $family.
+is_installed() {
+    case $family in
+        fedora) rpm -q --quiet "$1" ;;
+        debian) dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q 'ok installed$' ;;
+        arch) pacman -Qq "$1" >/dev/null 2>&1 ;;
+    esac
+}
+
+# Offers to install the host packages Photon needs. Other distributions rely on
+# `photon service check`, which names what is missing.
+install_prerequisites() {
+    os_release=${PHOTON_OS_RELEASE:-/etc/os-release}
+    family=""
+    for id in $(sed -n 's/^ID=//p; s/^ID_LIKE=//p' "$os_release" 2>/dev/null | sed "s/[\"']//g"); do
+        case $id in
+            fedora|rhel|centos) family=fedora ;;
+            debian|ubuntu) family=debian ;;
+            arch) family=arch ;;
+            *) continue ;;
+        esac
+        break
+    done
+    case $family in
+        fedora) packages="systemd-libs kmod"; manager="dnf install -y" ;;
+        debian) packages="libudev1 kmod"; manager="apt-get install -y" ;;
+        arch) packages="systemd-libs kmod"; manager="pacman -S --needed --noconfirm" ;;
+        *) return 0 ;;
+    esac
+    # restorecon gives the installed files the labels that let systemd run them.
+    if [ -e "${PHOTON_SELINUX_ROOT:-/sys/fs/selinux}/enforce" ] && [ "$family" != arch ]; then
+        packages="$packages policycoreutils"
+    fi
+    missing=""
+    for package in $packages; do
+        is_installed "$package" || missing="$missing $package"
+    done
+    [ -n "$missing" ] || return 0
+    say "Photon needs these packages:$missing"
+    ask "Install them with sudo ${manager%% *}?" || fail "the packages above are missing; nothing was installed"
+    # shellcheck disable=SC2086 # the command and the package list are split on purpose
+    run sudo $manager $missing || fail "the packages were not installed"
+}
+
 [ "$(id -u)" -ne 0 ] || fail "do not run this script as root; it calls sudo for the step that needs it"
 [ "$(uname -s)" = Linux ] || fail "Photon runs on Linux only"
 [ "$(uname -m)" = x86_64 ] || fail "Photon's bundle is built for x86_64, not $(uname -m)"
@@ -110,7 +154,7 @@ installed=""
 if command -v photon >/dev/null 2>&1; then
     installed=$(photon --version 2>/dev/null | sed -n 's/^photon //p')
 fi
-if [ "$installed" = "$version" ]; then
+if [ "$installed" = "$version" ] && systemctl is-active --quiet photon.service 2>/dev/null; then
     say "Photon $version is already installed."
     exit 0
 fi
@@ -122,9 +166,12 @@ curl -fsSL -o "$work/photon" "$base/photon" || fail "cannot download $base/photo
 chmod +x "$work/photon"
 say "Checksum verified."
 
+install_prerequisites
 "$work/photon" service check || fail "the dependencies above are missing; nothing was installed"
 
-if [ -n "$installed" ]; then
+if [ "$installed" = "$version" ]; then
+    question="Photon $version is installed but not running. Reinstall it?"
+elif [ -n "$installed" ]; then
     question="Upgrade Photon $installed to $version?"
 elif command -v kira-lights >/dev/null 2>&1; then
     say "KiraLights is installed: Photon replaces its service and keeps its color."

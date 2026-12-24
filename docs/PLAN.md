@@ -88,7 +88,7 @@ Use a minimal TOML or similarly small configuration. A future configuration need
 
 The system service runs as root because the RAM backend requires direct SMBus access. It also has access to the selected `/dev/hidraw` node, so Photon does not install udev permission rules. Device-arrival handling stays inside the process rather than spawning a privileged action for every udev event.
 
-Build with `python3 tools/build_bundle.py`, then install with `sudo dist/photon service install`. The command installs the executable under `/usr/local/lib/photon`, exposes it as `/usr/local/bin/photon`, and configures the boot-time root systemd unit to execute that global command. It preserves `/etc/photon/config.toml` across uninstall/reinstall.
+Build with `python3 tools/build_bundle.py`, then install with `sudo dist/photon service install`. The command installs the executable under `/opt/photon/bin`, exposes it as `/usr/local/bin/photon`, and configures the boot-time root systemd unit to execute that global command. It preserves `/etc/photon/config.toml` across uninstall/reinstall.
 
 ## Risks and unknowns
 

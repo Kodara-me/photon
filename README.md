@@ -29,6 +29,7 @@ headers. It changes lighting only; fan and pump speeds stay with their own tools
 
 - Linux with systemd running, kernel `hidraw` support and libudev (`systemd-libs` on Arch
   and Fedora, `libudev1` on Debian and Ubuntu).
+- With SELinux enabled, as on Fedora: `restorecon` (`policycoreutils`).
 - For the RAM: `i2c-dev`, the SMBus adapter driver and kernel-bound `spd5118` DDR5 hubs. A
   missing `/dev/i2c-*` only disables the RAM; the rest still works.
 - Solaar and OpenRGB stopped: they compete for the same devices.
@@ -43,9 +44,10 @@ The bundle carries its own Python, hidapi and pyudev; the host needs neither Pyt
 curl -fsSL https://github.com/jstmichel/photon/releases/latest/download/get-photon.sh | sh
 ```
 
-The script downloads the latest bundle, checks it against the release's `SHA256SUMS`, runs
+The script downloads the latest bundle, checks it against the release's `SHA256SUMS`, offers
+to install the missing packages (Fedora, Debian, Ubuntu, Arch and their derivatives), runs
 `photon service check`, asks before installing, then runs `sudo photon service install`. It
-stops early when that version is already installed. Options: `--version v0.1.0`, `--yes`,
+stops early when that version is already installed and running. Options: `--version v0.1.0`, `--yes`,
 `--dry-run` (pass them with `| sh -s -- --dry-run`). Read it first if you like:
 [scripts/get-photon.sh](scripts/get-photon.sh).
 
@@ -62,12 +64,13 @@ chmod +x photon
 sudo ./photon service install
 ```
 
-`service check` reports missing runtime dependencies without changing anything; the
-installer neither installs packages nor loads kernel modules.
+`service check` reports missing runtime dependencies without changing anything, and
+`service install` installs no packages.
 
-`service install` copies the bundle to `/usr/local/lib/photon/photon`, links
-`/usr/local/bin/photon` to it, writes `/etc/systemd/system/photon.service`, then enables and
-starts the service. The service runs as root because RAM control needs SMBus access, and it
+`service install` copies the bundle to `/opt/photon/bin/photon`, links
+`/usr/local/bin/photon` to it, writes `/etc/systemd/system/photon.service`, restores the
+SELinux labels when SELinux is enabled, then enables and starts the service. It fails when the
+service does not stay up. The unit loads `i2c-dev` for the RAM. The service runs as root because RAM control needs SMBus access, and it
 already holds the `hidraw` nodes, so no udev rules are installed. Running the install again
 upgrades and restarts it. The downloaded file can be removed afterwards.
 
@@ -100,7 +103,8 @@ journalctl -u photon.service -b
 
 The service waits for each controller to answer before writing, retries startup failures up
 to four times, then waits for udev device-arrival events. It applies once and closes each
-device.
+device. When the kernel could not configure the motherboard's RGB controller at boot, the
+service restarts that controller's USB port, at most twice.
 
 The same commands work by hand, for one device or all of them:
 

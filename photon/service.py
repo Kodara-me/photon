@@ -9,17 +9,27 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from .config import DEFAULT_COLOR_HEX, DEFAULT_CONFIG_PATH
 
 
 UNIT_NAME = "photon.service"
-INSTALL_DIRECTORY = Path("/usr/local/lib/photon")
-INSTALLED_EXECUTABLE = INSTALL_DIRECTORY / "photon"
+# SELinux policies label /opt/*/bin as bin_t, which systemd may execute. Files under
+# /usr/local/lib get lib_t instead.
+INSTALL_DIRECTORY = Path("/opt/photon")
+INSTALLED_EXECUTABLE = INSTALL_DIRECTORY / "bin" / "photon"
 COMMAND_PATH = Path("/usr/local/bin/photon")
 UNIT_PATH = Path("/etc/systemd/system") / UNIT_NAME
 CONFIG_PATH = DEFAULT_CONFIG_PATH
+
+# Installation layout of Photon 0.3.0 and earlier, migrated by ``install``.
+PREVIOUS_INSTALL_DIRECTORY = Path("/usr/local/lib/photon")
+PREVIOUS_INSTALLED_EXECUTABLE = PREVIOUS_INSTALL_DIRECTORY / "photon"
+
+SELINUX_ROOT = Path("/sys/fs/selinux")
+STARTUP_CHECKS = 5
 
 # Installation layout of the project's former name, migrated by ``install``.
 LEGACY_UNIT_NAME = "kira-lights.service"
@@ -37,6 +47,8 @@ def check_dependencies() -> int:
         failures.append("Linux is required")
     if not shutil.which("systemctl") or not Path("/run/systemd/system").is_dir():
         failures.append("systemd must be installed and running as the system init")
+    if _selinux_enabled() and not shutil.which("restorecon"):
+        failures.append("SELinux is enabled but restorecon was not found (package policycoreutils)")
     for name in ("hidraw", "pyudev"):
         try:
             module = importlib.import_module(name)
@@ -54,7 +66,7 @@ def check_dependencies() -> int:
     if not list(Path("/dev").glob("i2c-*")):
         print("RAM prerequisite: no /dev/i2c-* nodes found. The host needs i2c-dev, "
               "the SMBus adapter driver and kernel-bound spd5118 hubs. "
-              "No kernel modules or configuration were changed.")
+              "The installed service loads i2c-dev; this check changed nothing.")
     print("The service runs as root for hidraw and SMBus access. "
           "Hardware compatibility is verified separately by targeted probes.")
     return 1 if failures else 0
@@ -63,11 +75,11 @@ def check_dependencies() -> int:
 def unit_contents() -> str:
     return f"""[Unit]
 Description=Photon RGB controller
-After=local-fs.target systemd-udevd.service
-Wants=systemd-udevd.service
+After=local-fs.target systemd-udevd.service modprobe@i2c_dev.service
+Wants=systemd-udevd.service modprobe@i2c_dev.service
 
 [Service]
-Type=simple
+Type=exec
 ExecStart={COMMAND_PATH} monitor --config {CONFIG_PATH}
 Restart=on-failure
 RestartSec=5
@@ -87,16 +99,22 @@ def _write_file(path: Path, contents: str, mode: int) -> None:
 
 
 def _copy_executable(source: Path) -> None:
-    INSTALL_DIRECTORY.mkdir(parents=True, exist_ok=True)
-    temporary = INSTALL_DIRECTORY / ".photon.new"
-    shutil.copy2(source, temporary)
+    INSTALLED_EXECUTABLE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = INSTALLED_EXECUTABLE.with_name(".photon.new")
+    temporary.unlink(missing_ok=True)
+    # Contents only: copy2 would also copy the SELinux label of the download folder,
+    # which systemd may not execute.
+    shutil.copyfile(source, temporary)
     temporary.chmod(0o755)
     temporary.replace(INSTALLED_EXECUTABLE)
 
 
 def _is_managed_command_link() -> bool:
     try:
-        return COMMAND_PATH.is_symlink() and os.readlink(COMMAND_PATH) == str(INSTALLED_EXECUTABLE)
+        return COMMAND_PATH.is_symlink() and os.readlink(COMMAND_PATH) in (
+            str(INSTALLED_EXECUTABLE),
+            str(PREVIOUS_INSTALLED_EXECUTABLE),
+        )
     except OSError:
         return False
 
@@ -110,9 +128,24 @@ def _validate_command_path() -> None:
 def _install_command_link() -> None:
     _validate_command_path()
     COMMAND_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if COMMAND_PATH.exists() or COMMAND_PATH.is_symlink():
+    temporary = COMMAND_PATH.with_name(".photon.new")
+    temporary.unlink(missing_ok=True)
+    temporary.symlink_to(INSTALLED_EXECUTABLE)
+    temporary.replace(COMMAND_PATH)
+
+
+def _selinux_enabled() -> bool:
+    return (SELINUX_ROOT / "enforce").exists()
+
+
+def _restore_selinux_labels() -> None:
+    """Give the installed files the labels of the host's SELinux policy."""
+    if not _selinux_enabled():
         return
-    COMMAND_PATH.symlink_to(INSTALLED_EXECUTABLE)
+    paths = [str(path) for path in (INSTALL_DIRECTORY, COMMAND_PATH, UNIT_PATH, CONFIG_PATH.parent)]
+    completed = subprocess.run(["restorecon", "-RF", *paths], check=False, env=_host_environment())
+    if completed.returncode:
+        raise RuntimeError(f"restorecon failed with exit code {completed.returncode}")
 
 
 def _migrate_legacy_install() -> None:
@@ -137,11 +170,30 @@ def _migrate_legacy_install() -> None:
         shutil.rmtree(LEGACY_INSTALL_DIRECTORY)
 
 
+def _host_environment() -> dict[str, str]:
+    """The environment without PyInstaller's library path, so host tools load host libraries."""
+    environment = dict(os.environ)
+    original = environment.pop("LD_LIBRARY_PATH_ORIG", None)
+    if original is not None:
+        environment["LD_LIBRARY_PATH"] = original
+    elif getattr(sys, "frozen", False):
+        environment.pop("LD_LIBRARY_PATH", None)
+    return environment
+
+
 def _systemctl(*arguments: str, check: bool = True) -> int:
-    completed = subprocess.run(["systemctl", *arguments], check=False)
+    completed = subprocess.run(["systemctl", *arguments], check=False, env=_host_environment())
     if check and completed.returncode:
         raise RuntimeError(f"systemctl {' '.join(arguments)} failed with exit code {completed.returncode}")
     return completed.returncode
+
+
+def _verify_running() -> None:
+    """Fail when the service does not stay up for a few seconds after its start."""
+    for _ in range(STARTUP_CHECKS):
+        time.sleep(1)
+        if _systemctl("is-active", "--quiet", UNIT_NAME, check=False):
+            raise RuntimeError(f"{UNIT_NAME} is installed but not running; see journalctl -u {UNIT_NAME} -b")
 
 
 def _require_root() -> None:
@@ -166,11 +218,14 @@ def install(executable: Path) -> None:
     if not CONFIG_PATH.exists():
         _write_file(CONFIG_PATH, f'color = "{DEFAULT_COLOR_HEX}"\n', 0o644)
     _write_file(UNIT_PATH, unit_contents(), 0o644)
+    _restore_selinux_labels()
     _systemctl("daemon-reload")
-    _systemctl("enable", "--now", UNIT_NAME)
-    # ``enable --now`` leaves an already-active unit running its old bundle.
-    # Restart so this install path is also a reliable in-place upgrade.
+    _systemctl("enable", UNIT_NAME)
+    # Restart rather than start: an already-active unit would keep its old bundle.
     _systemctl("restart", UNIT_NAME)
+    _verify_running()
+    if PREVIOUS_INSTALL_DIRECTORY.exists():
+        shutil.rmtree(PREVIOUS_INSTALL_DIRECTORY)
 
 
 def uninstall() -> None:
@@ -179,8 +234,9 @@ def uninstall() -> None:
     UNIT_PATH.unlink(missing_ok=True)
     if _is_managed_command_link():
         COMMAND_PATH.unlink()
-    if INSTALL_DIRECTORY.exists():
-        shutil.rmtree(INSTALL_DIRECTORY)
+    for directory in (INSTALL_DIRECTORY, PREVIOUS_INSTALL_DIRECTORY):
+        if directory.exists():
+            shutil.rmtree(directory)
     _systemctl("daemon-reload")
 
 

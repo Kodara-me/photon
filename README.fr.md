@@ -31,6 +31,7 @@ des ventilateurs et de la pompe reste gérée par leurs propres outils.
 
 - Linux avec systemd, la prise en charge `hidraw` du noyau et libudev (`systemd-libs` sur
   Arch et Fedora, `libudev1` sur Debian et Ubuntu).
+- Avec SELinux activé, comme sur Fedora : `restorecon` (`policycoreutils`).
 - Pour la mémoire : `i2c-dev`, le pilote de l’adaptateur SMBus et les concentrateurs DDR5
   `spd5118` liés au noyau. Sans `/dev/i2c-*`, seule la mémoire est désactivée ; le reste
   fonctionne.
@@ -48,8 +49,10 @@ curl -fsSL https://github.com/jstmichel/photon/releases/latest/download/get-phot
 ```
 
 Le script télécharge le dernier paquet autonome, le vérifie avec le `SHA256SUMS` de la
-version, lance `photon service check`, demande confirmation, puis lance
-`sudo photon service install`. Il s’arrête tout de suite si cette version est déjà installée.
+version, propose d’installer les paquets manquants (Fedora, Debian, Ubuntu, Arch et leurs
+dérivées), lance `photon service check`, demande confirmation, puis lance
+`sudo photon service install`. Il s’arrête tout de suite si cette version est déjà installée
+et en marche.
 Options : `--version v0.1.0`, `--yes`, `--dry-run` (à passer avec `| sh -s -- --dry-run`).
 Vous pouvez le lire avant : [scripts/get-photon.sh](scripts/get-photon.sh).
 
@@ -67,12 +70,13 @@ chmod +x photon
 sudo ./photon service install
 ```
 
-`service check` signale les dépendances manquantes sans rien modifier ; l’installateur
-n’installe aucun paquet et ne charge aucun module du noyau.
+`service check` signale les dépendances manquantes sans rien modifier, et `service install`
+n’installe aucun paquet.
 
-`service install` copie le paquet dans `/usr/local/lib/photon/photon`, crée le lien
-`/usr/local/bin/photon`, écrit `/etc/systemd/system/photon.service`, puis active et démarre
-le service. Le service tourne en root, car la mémoire demande un accès SMBus ; il a donc déjà
+`service install` copie le paquet dans `/opt/photon/bin/photon`, crée le lien
+`/usr/local/bin/photon`, écrit `/etc/systemd/system/photon.service`, rétablit les étiquettes
+SELinux si SELinux est activé, puis active et démarre le service. La commande échoue si le
+service ne reste pas en marche. L’unité charge `i2c-dev` pour la mémoire. Le service tourne en root, car la mémoire demande un accès SMBus ; il a donc déjà
 accès aux nœuds `hidraw` et aucune règle udev n’est installée. Relancer l’installation met à
 jour et redémarre le service. Le fichier téléchargé peut ensuite être supprimé.
 
@@ -105,7 +109,9 @@ journalctl -u photon.service -b
 
 Le service attend que chaque contrôleur réponde avant d’écrire, réessaie jusqu’à quatre fois
 en cas d’échec au démarrage, puis attend les arrivées d’appareils signalées par udev. Il
-applique la couleur une fois et referme chaque appareil.
+applique la couleur une fois et referme chaque appareil. Quand le noyau n’a pas réussi à
+configurer le contrôleur RVB de la carte mère au démarrage, le service relance le port USB de
+ce contrôleur, deux fois au plus.
 
 Les mêmes commandes s’utilisent à la main, pour un appareil ou pour tous :
 

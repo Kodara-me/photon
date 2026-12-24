@@ -65,6 +65,8 @@ class GetPhotonTests(unittest.TestCase):
             "XDG_CACHE_HOME": str(self.cache),
             "PHOTON_RELEASES_URL": "https://releases.test",
             "FAKE": str(self.root),
+            "PHOTON_OS_RELEASE": str(self.root / "os-release"),
+            "PHOTON_SELINUX_ROOT": str(self.root / "selinux"),
             **environment,
         }
         result = subprocess.run(
@@ -101,10 +103,61 @@ class GetPhotonTests(unittest.TestCase):
 
     def test_the_installed_version_is_not_reinstalled(self):
         self._stub("photon", 'echo "photon 0.1.0"\n')
+        self._stub("systemctl", "exit 0\n")
         code, output, log = self.run_script("--yes")
         self.assertEqual(code, 0, output)
         self.assertIn("already installed", output)
         self.assertEqual(log, "")
+
+    def test_the_installed_version_is_reinstalled_when_it_does_not_run(self):
+        self._stub("photon", 'echo "photon 0.1.0"\n')
+        self._stub("systemctl", "exit 3\n")
+        code, output, log = self.run_script("--yes")
+        self.assertEqual(code, 0, output)
+        self.assertIn("service install", log)
+
+    def _host(self, os_release, query, installed, selinux=False):
+        (self.root / "os-release").write_text(os_release)
+        self._stub(query, f'for last; do :; done\ncase " {installed} " in *" $last "*) echo "install ok installed" ;; *) exit 1 ;; esac\n')
+        for manager in ("dnf", "apt-get", "pacman"):
+            if manager != query:
+                self._stub(manager, "exit 0\n")
+        if selinux:
+            (self.root / "selinux").mkdir()
+            (self.root / "selinux/enforce").write_text("1")
+
+    def test_fedora_installs_the_missing_packages_first(self):
+        self._host('NAME="Fedora Linux"\nID=fedora\n', "rpm", "systemd-libs kmod", selinux=True)
+        code, output, log = self.run_script("--yes")
+        self.assertEqual(code, 0, output)
+        self.assertIn("sudo dnf install -y policycoreutils\n", log)
+        self.assertLess(log.index("sudo dnf"), log.index("service check"))
+
+    def test_nothing_is_installed_when_the_packages_are_there(self):
+        self._host("ID=fedora\n", "rpm", "systemd-libs kmod policycoreutils", selinux=True)
+        code, output, log = self.run_script("--yes")
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("dnf", log)
+
+    def test_a_derivative_uses_the_manager_of_its_family(self):
+        self._host('ID=linuxmint\nID_LIKE="ubuntu debian"\n', "dpkg-query", "kmod")
+        code, output, log = self.run_script("--yes")
+        self.assertEqual(code, 0, output)
+        self.assertIn("sudo apt-get install -y libudev1\n", log)
+
+    def test_missing_packages_are_not_installed_without_consent(self):
+        self._host("ID=fedora\n", "rpm", "kmod")
+        code, output, log = self.run_script()
+        self.assertEqual(code, 1)
+        self.assertIn("systemd-libs", output)
+        self.assertNotIn("sudo", log)
+
+    def test_dry_run_only_prints_the_package_install(self):
+        self._host("ID=fedora\n", "rpm", "kmod")
+        code, output, log = self.run_script("--yes", "--dry-run")
+        self.assertEqual(code, 0, output)
+        self.assertIn("would run: sudo dnf install -y systemd-libs", output)
+        self.assertNotIn("sudo", log)
 
     def test_an_older_version_is_upgraded(self):
         self._stub("photon", 'echo "photon 0.0.9"\n')
